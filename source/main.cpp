@@ -29,6 +29,11 @@ constexpr const char* kPluginDir = "sdmc:/kaihen/plugins";
 constexpr const char* kLoader = "ovll";      // this overlay's own host
 constexpr const char* kMtp = "sys-haze";
 
+// Plugins that hook into FS / game launches when the console starts: restarted while it runs
+// they did not hook in again (2026-12-18: seedswap-sig restarted -> every SeedSwap game crashed
+// at launch until a cold boot). They are left alone here.
+bool bootOnly(const std::string& n) { return n == "seedswap-sig"; }
+
 // ---------------------------------------------------------------- HEN
 
 Service g_hen{};
@@ -204,12 +209,17 @@ public:
 
         list->addItem(new tsl::elm::CategoryHeader("Plugins  \uE0E0 an/aus  \uE0E3 neu starten"));
         for (const auto& n : plugins) {
-            auto* item = new tsl::elm::ListItem(n == kLoader ? n + " (Overlay-Loader)" : n, "");
+            auto* item = new tsl::elm::ListItem(n == kLoader ? n + " (Overlay-Loader)"
+                                              : bootOnly(n) ? n + " (nur beim Boot)" : n, "");
             m_rows.push_back({n, item});
             item->setClickListener([this, n](u64 keys) {
                 const bool restart = keys & KEY_Y;
                 if (!(keys & KEY_A) && !restart) return false;
                 std::string text;
+                if (bootOnly(n)) {
+                    notify(n + ": nur beim Boot (Neustart im Betrieb laesst Spiele crashen)");
+                    return true;
+                }
                 if (n == kLoader) {
                     // ends this overlay: kaiHEN starts the loader again
                     if (!restart && !(keys & KEY_A)) return false;
@@ -235,7 +245,7 @@ public:
             if (!(keys & KEY_A)) return false;
             int ok = 0, failed = 0;
             for (const auto& n : plugins) {
-                if (n == kLoader || pluginState(n) != PState::On) continue;
+                if (n == kLoader || bootOnly(n) || pluginState(n) != PState::On) continue;
                 std::string text;
                 (runAction(n, HenPluginAction_Restart, text) ? ok : failed)++;
             }
@@ -249,6 +259,8 @@ public:
         });
         list->addItem(all);
         list->addItem(new tsl::elm::ListItem("kaiHEN selbst (Hot Reboot)", "App im hbmenu", true));
+        list->addItem(new tsl::elm::ListItem("Danach crashen SeedSwap-Spiele:", "", true));
+        list->addItem(new tsl::elm::ListItem("Switch komplett neu starten", "", true));
 
         frame->setContent(list);
         return frame;
