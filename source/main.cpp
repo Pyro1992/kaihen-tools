@@ -37,7 +37,9 @@ constexpr const char* kSeedSwapSig = "seedswap-sig";
 constexpr u32 kSigGetStatus = 0, kSigGiveFsProcess = 2;
 constexpr u32 kSigHasFs = 1u << 0;
 struct SigStatus { u32 version, flags, found, on, result, reserved; };
-bool bootOnly(const std::string&) { return false; }
+// Restarting seedswap-sig itself breaks SeedSwap games until a cold boot, even with FS handed
+// over again (2026-12-18, likely FS's code is already patched by the old instance). Never restart it.
+bool bootOnly(const std::string& n) { return n == kSeedSwapSig; }
 
 // ---------------------------------------------------------------- HEN
 
@@ -143,12 +145,12 @@ void notify(const std::string& text) {
     if (tsl::notification) tsl::notification->showNow(text, 22);
 }
 
-/// 1: armed now, 0: already had FS (or not installed / not running), -1: failed
+/// 1: armed now, 0: already had FS, 2: plugin not reachable (not running / not serving yet), -1: failed
 int seedswapArm(std::string& text) {
     if (!henOpen()) return -1;
     const HenPluginName name = makeName(kSeedSwapSig);
     Service p{};
-    if (R_FAILED(henOpenPlugin(&g_hen, &name, &p))) return 0;   // not running / no service
+    if (R_FAILED(henOpenPlugin(&g_hen, &name, &p))) return 2;   // not running / not serving yet
     SigStatus st{};
     Result rc = serviceDispatchOut(&p, kSigGetStatus, st);
     if (R_SUCCEEDED(rc) && (st.flags & kSigHasFs)) {
@@ -171,22 +173,14 @@ int seedswapArm(std::string& text) {
 
 /// After plugin restarts: wait a moment for seedswap-sig to serve, then hand it FS.
 void seedswapArmAfterRestart() {
-    for (int i = 0; i < 20; i++) {
-        std::string text;
+    std::string text;
+    for (int i = 0; i < 60; i++) {   // up to 15 s for the restarted plugin to serve
         const int r = seedswapArm(text);
-        if (r != 0 || pluginState(kSeedSwapSig) != PState::On) {
-            if (!text.empty()) notify(text);
-            return;
-        }
-        // 0 with the plugin running: either it has FS already, or it does not serve yet
-        const HenPluginName name = makeName(kSeedSwapSig);
-        Service p{};
-        if (R_SUCCEEDED(henOpenPlugin(&g_hen, &name, &p))) {
-            serviceClose(&p);
-            return;   // serves and has FS
-        }
+        if (r != 2) break;
         svcSleepThread(250'000'000);
     }
+    if (text.empty()) text = "SeedSwap-Signatur: Plugin antwortet nicht";
+    notify(text);
 }
 
 // ---------------------------------------------------------------- plugins on the SD card
@@ -337,7 +331,8 @@ public:
     void initServices() override {
         // after a kaiHEN hot reboot seedswap-sig has no FS process: opening the overlay fixes it
         std::string text;
-        if (seedswapArm(text) != 0) g_startNote = text;
+        const int r = seedswapArm(text);
+        if (r == 1 || r == -1) g_startNote = text;
     }
     void exitServices() override { henClose(); }
     std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<ToolsGui>(); }
