@@ -42,7 +42,7 @@ include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
 #---------------------------------------------------------------------------------
 APP_TITLE	:= kaiHEN Tools
 APP_AUTHOR	:= Pyro1992
-APP_VERSION	:= 0.1.1
+APP_VERSION	:= 0.2.0
 TARGET		:= kaihen-tools
 BUILD		:= build
 SOURCES		:= source common

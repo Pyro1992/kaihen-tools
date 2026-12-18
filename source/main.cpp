@@ -29,14 +29,20 @@ constexpr const char* kPluginDir = "sdmc:/kaihen/plugins";
 constexpr const char* kLoader = "ovll";      // this overlay's own host
 constexpr const char* kMtp = "sys-haze";
 
-// Plugins that hook into FS / game launches when the console starts: restarted while it runs
-// they did not hook in again (2026-12-18: seedswap-sig restarted -> every SeedSwap game crashed
-// at launch until a cold boot). They are left alone here.
-bool bootOnly(const std::string& n) { return n == "seedswap-sig"; }
+// SeedSwap's signature plugin: restarted while the console runs (plugin restart, kaiHEN hot
+// reboot) it has no handle to FS's process, so it cannot patch the signature checks and every
+// SeedSwap game crashes at launch (2026-12-18). The SeedSwap app hands it HEN's FS process when it
+// opens (SIGCMD_GIVE_FS_PROCESS, SeedSwap source/sigcmd.h); this overlay does the same.
+constexpr const char* kSeedSwapSig = "seedswap-sig";
+constexpr u32 kSigGetStatus = 0, kSigGiveFsProcess = 2;
+constexpr u32 kSigHasFs = 1u << 0;
+struct SigStatus { u32 version, flags, found, on, result, reserved; };
+bool bootOnly(const std::string&) { return false; }
 
 // ---------------------------------------------------------------- HEN
 
 Service g_hen{};
+std::string g_startNote;   // shown once the overlay is up
 bool g_henOpen = false;
 Result g_henRc = 0;
 
@@ -137,6 +143,52 @@ void notify(const std::string& text) {
     if (tsl::notification) tsl::notification->showNow(text, 22);
 }
 
+/// 1: armed now, 0: already had FS (or not installed / not running), -1: failed
+int seedswapArm(std::string& text) {
+    if (!henOpen()) return -1;
+    const HenPluginName name = makeName(kSeedSwapSig);
+    Service p{};
+    if (R_FAILED(henOpenPlugin(&g_hen, &name, &p))) return 0;   // not running / no service
+    SigStatus st{};
+    Result rc = serviceDispatchOut(&p, kSigGetStatus, st);
+    if (R_SUCCEEDED(rc) && (st.flags & kSigHasFs)) {
+        serviceClose(&p);
+        return 0;
+    }
+    Handle fs = INVALID_HANDLE;
+    rc = henGetFilesystemProcess(&g_hen, &fs);
+    if (R_SUCCEEDED(rc)) rc = serviceDispatch(&p, kSigGiveFsProcess, .in_num_handles = 1, .in_handles = {fs});
+    if (fs != INVALID_HANDLE) svcCloseHandle(fs);
+    SigStatus after{};
+    const bool ok = R_SUCCEEDED(rc) && R_SUCCEEDED(serviceDispatchOut(&p, kSigGetStatus, after)) && (after.flags & kSigHasFs);
+    serviceClose(&p);
+    char buf[96];
+    if (ok) std::snprintf(buf, sizeof(buf), "SeedSwap-Signatur wieder aktiv");
+    else std::snprintf(buf, sizeof(buf), "SeedSwap-Signatur: Fehler 0x%X (SeedSwap-App oeffnen)", rc);
+    text = buf;
+    return ok ? 1 : -1;
+}
+
+/// After plugin restarts: wait a moment for seedswap-sig to serve, then hand it FS.
+void seedswapArmAfterRestart() {
+    for (int i = 0; i < 20; i++) {
+        std::string text;
+        const int r = seedswapArm(text);
+        if (r != 0 || pluginState(kSeedSwapSig) != PState::On) {
+            if (!text.empty()) notify(text);
+            return;
+        }
+        // 0 with the plugin running: either it has FS already, or it does not serve yet
+        const HenPluginName name = makeName(kSeedSwapSig);
+        Service p{};
+        if (R_SUCCEEDED(henOpenPlugin(&g_hen, &name, &p))) {
+            serviceClose(&p);
+            return;   // serves and has FS
+        }
+        svcSleepThread(250'000'000);
+    }
+}
+
 // ---------------------------------------------------------------- plugins on the SD card
 
 std::vector<std::string> listPlugins() {
@@ -233,6 +285,7 @@ public:
                                                   : HenPluginAction_Start;
                 runAction(n, a, text);
                 notify(text);
+                if (n == kSeedSwapSig && a != HenPluginAction_Stop) seedswapArmAfterRestart();
                 m_nextRefresh = 0;
                 return true;
             });
@@ -252,6 +305,7 @@ public:
             char buf[96];
             std::snprintf(buf, sizeof(buf), "%d Plugins neu gestartet%s", ok, failed ? ", Fehler bei einigen" : "");
             notify(buf);
+            seedswapArmAfterRestart();
             // last the loader itself: this overlay ends, kaiHEN starts it again
             std::string text;
             runAction(kLoader, HenPluginAction_Restart, text);
@@ -259,14 +313,18 @@ public:
         });
         list->addItem(all);
         list->addItem(new tsl::elm::ListItem("kaiHEN selbst (Hot Reboot)", "App im hbmenu", true));
-        list->addItem(new tsl::elm::ListItem("Danach crashen SeedSwap-Spiele:", "", true));
-        list->addItem(new tsl::elm::ListItem("Switch komplett neu starten", "", true));
+        list->addItem(new tsl::elm::ListItem("Danach kaiHEN Tools einmal oeffnen:", "", true));
+        list->addItem(new tsl::elm::ListItem("macht SeedSwap-Spiele wieder startbar", "", true));
 
         frame->setContent(list);
         return frame;
     }
 
     void update() override {
+        if (!g_startNote.empty()) {
+            notify(g_startNote);
+            g_startNote.clear();
+        }
         const u64 now = armTicksToNs(armGetSystemTick()) / 1'000'000ull;
         if (now < m_nextRefresh) return;
         m_nextRefresh = now + 1000;
@@ -276,7 +334,11 @@ public:
 
 class ToolsOverlay : public tsl::Overlay {
 public:
-    void initServices() override {}
+    void initServices() override {
+        // after a kaiHEN hot reboot seedswap-sig has no FS process: opening the overlay fixes it
+        std::string text;
+        if (seedswapArm(text) != 0) g_startNote = text;
+    }
     void exitServices() override { henClose(); }
     std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<ToolsGui>(); }
 };
