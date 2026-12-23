@@ -2,12 +2,15 @@
 //
 //   USB:      MTP (sys-haze) on/off
 //   Plugins:  every folder in sdmc:/kaihen/plugins: A turns it on or off, Y restarts it.
-//             ovll (the overlay loader this overlay runs in) can only be restarted.
+//             nx-ovlloader (formerly ovll), which this overlay runs in, can only be restarted (Y).
 //   kaiHEN:   restart every plugin (what a hot reboot does for plugins, e.g. after an update).
 //
 // The overlay runs inside nx-ovlloader, a kaiHEN plugin. HEN refuses a hot reload (new HEN/RO)
 // from a plugin, since the reload ends every plugin, so that stays with the hot-reboot app in the
 // homebrew menu. Plugin actions (henRunPluginAction) are allowed.
+//
+// Everything that talks to HEN runs on a thread of its own: HEN can take a while to answer, and
+// the menu must not stand still meanwhile (a press made then lands on the wrong plugin).
 
 #define TESLA_INIT_IMPL
 #include <ultra.hpp>
@@ -18,15 +21,18 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace {
 
 constexpr const char* kPluginDir = "sdmc:/kaihen/plugins";
-constexpr const char* kLoader = "ovll";      // this overlay's own host
+// This overlay's own host: stopping it ends every overlay until the next boot. It was renamed.
+bool isLoader(const std::string& n) { return n == "nx-ovlloader" || n == "ovll"; }
 constexpr const char* kMtp = "sys-haze";
 
 // SeedSwap's signature plugin: restarted while the console runs (plugin restart, kaiHEN hot
@@ -44,7 +50,7 @@ bool bootOnly(const std::string& n) { return n == kSeedSwapSig; }
 // ---------------------------------------------------------------- HEN
 
 Service g_hen{};
-std::string g_startNote;   // shown once the overlay is up
+std::atomic<bool> g_quit{false};   // the overlay closes: the worker stops waiting
 bool g_henOpen = false;
 Result g_henRc = 0;
 
@@ -118,7 +124,7 @@ bool runAction(const std::string& n, HenPluginAction action, std::string& text) 
         return false;
     }
     HenPluginActionStatus st{};
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 100 && !g_quit; i++) {
         svcSleepThread(100'000'000);
         if (R_FAILED(henGetPluginActionStatus(&g_hen, &st))) break;
         if (st.phase == HenPluginActionPhase_Finished) break;
@@ -141,8 +147,15 @@ bool runAction(const std::string& n, HenPluginAction action, std::string& text) 
     return true;
 }
 
+Mutex g_lock{};   // guards g_notes and g_job
+
+std::vector<std::string> g_notes;   // from the worker, shown by the menu
+
+/// From any thread: the menu shows it with its next picture.
 void notify(const std::string& text) {
-    if (tsl::notification) tsl::notification->showNow(text, 22);
+    mutexLock(&g_lock);
+    g_notes.push_back(text);
+    mutexUnlock(&g_lock);
 }
 
 /// 1: armed now, 0: already had FS, 2: plugin not reachable (not running / not serving yet), -1: failed
@@ -174,11 +187,12 @@ int seedswapArm(std::string& text) {
 /// After plugin restarts: wait a moment for seedswap-sig to serve, then hand it FS.
 void seedswapArmAfterRestart() {
     std::string text;
-    for (int i = 0; i < 60; i++) {   // up to 15 s for the restarted plugin to serve
+    for (int i = 0; i < 60 && !g_quit; i++) {   // up to 15 s for the restarted plugin to serve
         const int r = seedswapArm(text);
         if (r != 2) break;
         svcSleepThread(250'000'000);
     }
+    if (g_quit) return;
     if (text.empty()) text = "SeedSwap-Signatur: Plugin antwortet nicht";
     notify(text);
 }
@@ -206,27 +220,152 @@ std::vector<std::string> listPlugins() {
     return out;
 }
 
-// ---------------------------------------------------------------- UI
+// ---------------------------------------------------------------- worker: all of the HEN calls
 
-struct Row {
+struct Plugin {
     std::string name;
-    tsl::elm::ListItem* item = nullptr;
+    std::atomic<PState> state{PState::Unknown};
+    std::atomic<bool> known{false};   // asked at least once
 };
 
-class ToolsGui : public tsl::Gui {
-    std::vector<Row> m_rows;
-    tsl::elm::ToggleListItem* m_mtp = nullptr;
-    bool m_hasMtp = false;
-    u64 m_nextRefresh = 0;
+enum class JobKind { None, Action, RestartAll };
+struct Job {
+    JobKind kind = JobKind::None;
+    size_t index = 0;
+    HenPluginAction action{};
+};
 
-    void refreshStates() {
-        for (auto& r : m_rows) {
-            const PState s = pluginState(r.name);
-            r.item->setValue(stateText(s), s != PState::On);
+std::vector<std::unique_ptr<Plugin>> g_plugins;   // fixed while the worker runs
+Job g_job;
+std::atomic<bool> g_busy{false};   // a job waits or runs
+Thread g_worker{};
+bool g_workerUp = false;
+
+/// False while another job runs: presses are not queued up.
+bool submit(const Job& job) {
+    if (!g_workerUp || g_busy.exchange(true)) return false;
+    mutexLock(&g_lock);
+    g_job = job;
+    mutexUnlock(&g_lock);
+    return true;
+}
+
+void restartAll() {
+    int ok = 0, failed = 0;
+    std::string loader;
+    for (const auto& p : g_plugins) {
+        if (g_quit) return;
+        if (isLoader(p->name)) {
+            if (pluginState(p->name) == PState::On) loader = p->name;
+            continue;
         }
-        if (m_mtp) {
-            const PState s = pluginState(kMtp);
-            if ((s == PState::On) != m_mtp->getState()) m_mtp->setState(s == PState::On);
+        if (bootOnly(p->name) || pluginState(p->name) != PState::On) continue;
+        std::string text;
+        (runAction(p->name, HenPluginAction_Restart, text) ? ok : failed)++;
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%d Plugins neu gestartet%s", ok, failed ? ", Fehler bei einigen" : "");
+    notify(buf);
+    seedswapArmAfterRestart();
+    if (loader.empty() || g_quit) return;
+    // last the loader itself: this overlay ends, kaiHEN starts it again
+    std::string text;
+    if (!runAction(loader, HenPluginAction_Restart, text)) notify(text);
+}
+
+void workerMain(void*) {
+    {   // after a kaiHEN hot reboot seedswap-sig has no FS process: opening the overlay fixes it
+        std::string text;
+        const int r = seedswapArm(text);
+        if (r == 1 || r == -1) notify(text);
+    }
+    u64 next = 0;
+    while (!g_quit) {
+        mutexLock(&g_lock);
+        const Job job = g_job;
+        g_job = {};
+        mutexUnlock(&g_lock);
+        if (job.kind != JobKind::None) {
+            if (job.kind == JobKind::RestartAll) {
+                restartAll();
+            } else {
+                Plugin& p = *g_plugins[job.index];
+                std::string text;
+                runAction(p.name, job.action, text);
+                notify(text);
+                p.state = pluginState(p.name);
+            }
+            g_busy = false;
+            next = 0;
+        }
+        const u64 now = armTicksToNs(armGetSystemTick());
+        if (now >= next) {
+            for (const auto& p : g_plugins) {
+                if (g_quit) break;
+                p->state = pluginState(p->name);
+                p->known = true;
+            }
+            next = armTicksToNs(armGetSystemTick()) + 1'000'000'000ull;
+        }
+        svcSleepThread(30'000'000);
+    }
+}
+
+void workerStart() {
+    if (g_workerUp) return;
+    g_quit = false;
+    if (R_FAILED(threadCreate(&g_worker, workerMain, nullptr, nullptr, 0x8000, 0x3F, -2))) return;
+    if (R_FAILED(threadStart(&g_worker))) {
+        threadClose(&g_worker);
+        return;
+    }
+    g_workerUp = true;
+}
+
+void workerStop() {
+    if (!g_workerUp) return;
+    g_quit = true;
+    threadWaitForExit(&g_worker);
+    threadClose(&g_worker);
+    g_workerUp = false;
+}
+
+// ---------------------------------------------------------------- UI
+
+class ToolsGui : public tsl::Gui {
+    struct Row {
+        tsl::elm::ListItem* item = nullptr;
+        std::string shown;
+    };
+    std::vector<Row> m_rows;   // as g_plugins
+    tsl::elm::ToggleListItem* m_mtp = nullptr;
+    size_t m_mtpIndex = 0;
+    int m_pending = -1;   // the plugin whose action runs
+
+    /// Hands an action to the worker; the row shows "..." until it is done.
+    bool act(size_t index, HenPluginAction action) {
+        if (!submit({JobKind::Action, index, action})) {
+            notify("Moment, die letzte Aktion läuft noch");
+            return false;
+        }
+        m_pending = static_cast<int>(index);
+        return true;
+    }
+
+    void showStates() {
+        const bool busy = g_busy;
+        if (!busy) m_pending = -1;
+        for (size_t i = 0; i < m_rows.size(); i++) {
+            const Plugin& p = *g_plugins[i];
+            const PState s = p.state;
+            const std::string text = !p.known || static_cast<int>(i) == m_pending ? "..." : stateText(s);
+            if (text == m_rows[i].shown) continue;
+            m_rows[i].shown = text;
+            m_rows[i].item->setValue(text, s != PState::On);
+        }
+        if (m_mtp && !busy && g_plugins[m_mtpIndex]->known) {
+            const bool on = g_plugins[m_mtpIndex]->state == PState::On;
+            if (on != m_mtp->getState()) m_mtp->setState(on);
         }
     }
 
@@ -234,19 +373,25 @@ public:
     tsl::elm::Element* createUI() override {
         auto* frame = new tsl::elm::OverlayFrame("kaiHEN Tools", APP_VERSION);
         auto* list = new tsl::elm::List();
-        const std::vector<std::string> plugins = listPlugins();
-
-        for (const auto& n : plugins)
-            if (n == kMtp) m_hasMtp = true;
+        bool hasMtp = false;
+        if (!g_workerUp) {
+            g_plugins.clear();
+            for (const auto& n : listPlugins()) {
+                g_plugins.push_back(std::make_unique<Plugin>());
+                g_plugins.back()->name = n;
+            }
+        }
+        for (size_t i = 0; i < g_plugins.size(); i++)
+            if (g_plugins[i]->name == kMtp) {
+                hasMtp = true;
+                m_mtpIndex = i;
+            }
 
         list->addItem(new tsl::elm::CategoryHeader("USB"));
-        if (m_hasMtp) {
-            m_mtp = new tsl::elm::ToggleListItem("MTP (sys-haze)", pluginState(kMtp) == PState::On);
+        if (hasMtp) {
+            m_mtp = new tsl::elm::ToggleListItem("MTP (sys-haze)", false);
             m_mtp->setStateChangedListener([this](bool on) {
-                std::string text;
-                runAction(kMtp, on ? HenPluginAction_Start : HenPluginAction_Stop, text);
-                notify(std::string("MTP ") + (on ? "an: " : "aus: ") + text);
-                m_nextRefresh = 0;
+                act(m_mtpIndex, on ? HenPluginAction_Start : HenPluginAction_Stop);
             });
             list->addItem(m_mtp);
         } else {
@@ -254,33 +399,31 @@ public:
         }
 
         list->addItem(new tsl::elm::CategoryHeader("Plugins  \uE0E0 an/aus  \uE0E3 neu starten"));
-        for (const auto& n : plugins) {
-            auto* item = new tsl::elm::ListItem(n == kLoader ? n + " (Overlay-Loader)"
-                                              : bootOnly(n) ? n + " (nur beim Boot)" : n, "");
-            m_rows.push_back({n, item});
-            item->setClickListener([this, n](u64 keys) {
+        for (size_t i = 0; i < g_plugins.size(); i++) {
+            const std::string n = g_plugins[i]->name;
+            auto* item = new tsl::elm::ListItem(isLoader(n) ? n + " (nur \uE0E3)"
+                                              : bootOnly(n) ? n + " (nur beim Boot)" : n, "...");
+            m_rows.push_back({item, "..."});
+            item->setClickListener([this, n, i](u64 keys) {
                 const bool restart = keys & KEY_Y;
                 if (!(keys & KEY_A) && !restart) return false;
-                std::string text;
                 if (bootOnly(n)) {
                     notify(n + ": nur beim Boot (Neustart im Betrieb laesst Spiele crashen)");
                     return true;
                 }
-                if (n == kLoader) {
-                    // ends this overlay: kaiHEN starts the loader again
-                    if (!restart && !(keys & KEY_A)) return false;
-                    notify("Overlay-Loader wird neu gestartet");
-                    runAction(n, HenPluginAction_Restart, text);
+                if (isLoader(n) && !restart) {
+                    notify(n + " lädt die Overlays: bleibt an (\uE0E3 startet neu)");
                     return true;
                 }
-                const bool on = pluginState(n) == PState::On;
-                const HenPluginAction a = restart ? HenPluginAction_Restart
-                                        : on      ? HenPluginAction_Stop
-                                                  : HenPluginAction_Start;
-                runAction(n, a, text);
-                notify(text);
-                if (n == kSeedSwapSig && a != HenPluginAction_Stop) seedswapArmAfterRestart();
-                m_nextRefresh = 0;
+                const PState s = g_plugins[i]->state;
+                if (!restart && (!g_plugins[i]->known || (s != PState::On && s != PState::Off))) {
+                    notify(n + ": Status noch unbekannt");
+                    return true;
+                }
+                // restarting the loader ends this overlay: kaiHEN starts the loader again
+                act(i, restart          ? HenPluginAction_Restart
+                       : s == PState::On ? HenPluginAction_Stop
+                                         : HenPluginAction_Start);
                 return true;
             });
             list->addItem(item);
@@ -288,21 +431,10 @@ public:
 
         list->addItem(new tsl::elm::CategoryHeader("kaiHEN"));
         auto* all = new tsl::elm::ListItem("Alle Plugins neu starten", "\uE0E0");
-        all->setClickListener([this, plugins](u64 keys) {
+        all->setClickListener([](u64 keys) {
             if (!(keys & KEY_A)) return false;
-            int ok = 0, failed = 0;
-            for (const auto& n : plugins) {
-                if (n == kLoader || bootOnly(n) || pluginState(n) != PState::On) continue;
-                std::string text;
-                (runAction(n, HenPluginAction_Restart, text) ? ok : failed)++;
-            }
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "%d Plugins neu gestartet%s", ok, failed ? ", Fehler bei einigen" : "");
-            notify(buf);
-            seedswapArmAfterRestart();
-            // last the loader itself: this overlay ends, kaiHEN starts it again
-            std::string text;
-            runAction(kLoader, HenPluginAction_Restart, text);
+            notify(submit({JobKind::RestartAll}) ? "Plugins werden neu gestartet..."
+                                                 : "Moment, die letzte Aktion läuft noch");
             return true;
         });
         list->addItem(all);
@@ -311,30 +443,27 @@ public:
         list->addItem(new tsl::elm::ListItem("macht SeedSwap-Spiele wieder startbar", "", true));
 
         frame->setContent(list);
+        workerStart();
         return frame;
     }
 
     void update() override {
-        if (!g_startNote.empty()) {
-            notify(g_startNote);
-            g_startNote.clear();
-        }
-        const u64 now = armTicksToNs(armGetSystemTick()) / 1'000'000ull;
-        if (now < m_nextRefresh) return;
-        m_nextRefresh = now + 1000;
-        refreshStates();
+        std::vector<std::string> notes;
+        mutexLock(&g_lock);
+        notes.swap(g_notes);
+        mutexUnlock(&g_lock);
+        if (tsl::notification)
+            for (const auto& n : notes) tsl::notification->showNow(n, 22);
+        showStates();
     }
 };
 
 class ToolsOverlay : public tsl::Overlay {
 public:
-    void initServices() override {
-        // after a kaiHEN hot reboot seedswap-sig has no FS process: opening the overlay fixes it
-        std::string text;
-        const int r = seedswapArm(text);
-        if (r == 1 || r == -1) g_startNote = text;
+    void exitServices() override {
+        workerStop();
+        henClose();
     }
-    void exitServices() override { henClose(); }
     std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<ToolsGui>(); }
 };
 

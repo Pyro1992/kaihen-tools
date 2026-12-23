@@ -19,10 +19,10 @@ Made by Pyro1992 together with Claude (Anthropic). The UI is in German.
 - **Plugins:** every plugin in `sdmc:/kaihen/plugins/` with its state (`läuft` / `aus`,
   refreshed every second). **A** turns it on or off, **Y** restarts it (for example after
   copying a new build of it to the SD card).
-  - **ovll** (nx-ovlloader, which runs this overlay) can only be restarted. The overlay
+  - **nx-ovlloader** (formerly ovll, it runs this overlay) can only be restarted, with Y. The overlay
     closes, kaiHEN starts the loader again and Ultrahand comes back.
   - **seedswap-sig** (SeedSwap's signature plugin) is never restarted, see below.
-- **Alle Plugins neu starten:** restarts every running plugin, ovll last. This is the
+- **Alle Plugins neu starten:** restarts every running plugin, nx-ovlloader last. This is the
   plugin part of a hot reboot, enough after updating a plugin.
 - A short notification tells how each action went (with the error code if it failed).
 
@@ -56,7 +56,7 @@ homebrew menu for that; the overlay shows a hint.
   (tested with e4975e1).
 - **Ultrahand for Switch 2**: [nx-ovlloader](https://github.com/ppkantorski/nx-ovlloader)
   and [Ultrahand](https://github.com/ppkantorski/Ultrahand-Overlay) from their `nx2-develop`
-  branches, nx-ovlloader installed as the kaiHEN plugin `ovll`.
+  branches, nx-ovlloader installed as the kaiHEN plugin `nx-ovlloader`.
 - Optional: [sys-haze](https://github.com/ppkantorski/sys-haze) as a kaiHEN plugin for the
   MTP switch; [SeedSwap](https://github.com/Hinoaaaaaf212/SeedSwap) for the hot reload fix.
 - For the kaiHEN hot reload itself: a kaiHEN whose `sdmc:/kaihen/system.json` has
